@@ -1,30 +1,109 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // Allow public read access to translations (needed for Login Screen)
-    match /translations/{lang} {
-      allow read: if true;
-      allow write: if request.auth != null; // Only admins/auth users can edit
+
+    // ---------- Segédfüggvények ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+    function me() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function isAdmin() {
+      return signedIn() && me().get('isAdmin', false) == true;
+    }
+    function myHousehold() {
+      return me().get('householdId', request.auth.uid);
+    }
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+    // A felhasználó csak ezeket a saját mezőit módosíthatja (isAdmin / isPremium nem!)
+    function selfEditableKeys() {
+      return ['fullName', 'username', 'phoneNumber', 'profilePictureUrl',
+              'householdId', 'themePreference', 'totalXp', 'level', 'email', 'id'];
     }
 
-    match /pets/{petId} {
+    // ---------- Fordítások (bejelentkezés előtt is kell) ----------
+    match /translations/{lang} {
       allow read: if true;
-      allow write: if request.auth != null;
-      
-      match /{document=**} {
-        allow read, write: if request.auth != null;
+      allow write: if isAdmin();
+    }
+
+    // ---------- Felhasználók ----------
+    match /users/{userId} {
+      // Egyetlen dokumentum lekérése (get) nyilvános: a QR-profil oldal
+      // innen olvassa a gazdi nevét és telefonszámát. A teljes lista (list)
+      // NEM nyilvános, így nem lehet végigböngészni az összes felhasználót.
+      allow get: if true;
+      // Listázás: admin mindent; más csak a saját háztartása tagjait.
+      allow list: if isAdmin()
+                  || (signedIn() && resource.data.householdId == myHousehold());
+
+      // Regisztráció: csak saját dokumentum, admin/premium jog nélkül.
+      allow create: if signedIn() && request.auth.uid == userId
+                    && request.resource.data.get('isAdmin', false) == false
+                    && request.resource.data.get('isPremium', false) == false;
+
+      allow update: if isAdmin()
+                    // saját adatok, jogosultság-mezők nélkül
+                    || (signedIn() && request.auth.uid == userId
+                        && onlyChanges(selfEditableKeys()))
+                    // háztartás vezetője kirúghat egy tagot (visszaállítja a saját háztartására)
+                    || (signedIn() && resource.data.householdId == request.auth.uid
+                        && request.auth.uid != userId
+                        && onlyChanges(['householdId'])
+                        && request.resource.data.householdId == userId);
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Kisállatok ----------
+    match /pets/{petId} {
+      function petHousehold() {
+        return get(/databases/$(database)/documents/pets/$(petId)).data.get('householdId', '');
+      }
+      function petOwner() {
+        return get(/databases/$(database)/documents/pets/$(petId)).data.get('userId', '');
+      }
+      function canManagePet() {
+        return isAdmin() || (signedIn()
+          && (petOwner() == request.auth.uid || petHousehold() == myHousehold()));
+      }
+
+      // A QR-kód nyilvános profiloldalához egy kisállat lekérhető bejelentkezés nélkül.
+      allow get: if true;
+      allow list: if isAdmin()
+                  || (signedIn() && (resource.data.householdId == myHousehold()
+                                     || resource.data.userId == request.auth.uid));
+      allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
+      allow update: if isAdmin() || (signedIn()
+                    && (resource.data.userId == request.auth.uid
+                        || resource.data.householdId == myHousehold())
+                    // a tulajdonos nem cserélhető le
+                    && request.resource.data.userId == resource.data.userId);
+      allow delete: if canManagePet();
+
+      // weightHistory, milestones
+      match /{sub}/{docId} {
+        allow read, write: if canManagePet();
       }
     }
 
-    match /users/{userId} {
-      allow read: if true;
-      allow write: if request.auth != null;
+    // ---------- Feladatok ----------
+    match /tasks/{taskId} {
+      allow read: if isAdmin() || (signedIn()
+                  && (resource.data.userId == request.auth.uid
+                      || resource.data.householdId == myHousehold()));
+      allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAdmin() || (signedIn()
+                  && (resource.data.userId == request.auth.uid
+                      || resource.data.householdId == myHousehold()));
     }
 
-    // Default rule: Allow authenticated users to access everything else
+    // Minden más tiltva.
     match /{document=**} {
-      allow read, write: if request.auth != null;
+      allow read, write: if false;
     }
   }
 }
