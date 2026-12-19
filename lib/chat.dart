@@ -6,10 +6,11 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'footer.dart';
-import 'homepage.dart';
 import 'app_theme.dart';
 import 'app_toast.dart';
 import 'widgets/premium_widgets.dart';
+import 'utils/api.dart';
+import 'utils/task_logic.dart';
 
 class ChatPage extends StatefulWidget {
   @override
@@ -42,6 +43,7 @@ class _ChatPageState extends State<ChatPage> with TickerProviderStateMixin {
     try {
       final user = FirebaseAuth.instance.currentUser;
       if (user == null) {
+        if (!mounted) return;
         setState(() {
           _isPremium = false;
           _isLoadingPremium = false;
@@ -57,6 +59,7 @@ class _ChatPageState extends State<ChatPage> with TickerProviderStateMixin {
       final data = userDoc.data();
       final isPremium = (data?['isPremium'] as bool?) ?? false;
 
+      if (!mounted) return;
       setState(() {
         _isPremium = isPremium;
         _isLoadingPremium = false;
@@ -75,6 +78,7 @@ class _ChatPageState extends State<ChatPage> with TickerProviderStateMixin {
         });
       }
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _isPremium = false;
         _isLoadingPremium = false;
@@ -82,92 +86,89 @@ class _ChatPageState extends State<ChatPage> with TickerProviderStateMixin {
     }
   }
 
-  Future<List<String>> _getUserPets() async {
-    User? user = FirebaseAuth.instance.currentUser;
-    if (user != null) {
-      QuerySnapshot petQuery = await FirebaseFirestore.instance
-          .collection('pets')
-          .where('userId', isEqualTo: user.uid)
-          .get();
-      return petQuery.docs.map((doc) => doc['name'] as String).toList();
-    }
-    return [];
+  Future<String> _getHouseholdId(User user) async {
+    final doc = await FirebaseFirestore.instance
+        .collection('users')
+        .doc(user.uid)
+        .get();
+    return (doc.data()?['householdId'] as String?) ?? user.uid;
   }
 
-  Future<void> _addTask(String description, String date, String petName) async {
-    User? user = FirebaseAuth.instance.currentUser;
+  Future<List<String>> _getUserPets(String householdId) async {
+    final petQuery = await FirebaseFirestore.instance
+        .collection('pets')
+        .where('householdId', isEqualTo: householdId)
+        .get();
+    return petQuery.docs
+        .map((doc) => (doc.data()['name'] ?? '').toString())
+        .where((name) => name.isNotEmpty)
+        .toList();
+  }
+
+  void _addAiMessage(String text) {
+    if (!mounted) return;
+    setState(() {
+      _messages.add({'sender': 'ai', 'text': text});
+    });
+    _scrollToBottom();
+  }
+
+  Future<void> _addTask(AddTaskCommand cmd) async {
+    final user = FirebaseAuth.instance.currentUser;
     if (user == null) return;
 
-    final pets = await _getUserPets();
-
-    if (!pets.contains(petName)) {
-      AppToast.warning(context, 'Pet "$petName" does not exist');
-      return;
-    }
-
     try {
+      final householdId = await _getHouseholdId(user);
+      final pets = await _getUserPets(householdId);
+
+      // Kis- és nagybetűtől független egyezés, a tárolt nevet használjuk.
+      final petName = pets.firstWhere(
+        (p) => p.toLowerCase() == cmd.petName.toLowerCase(),
+        orElse: () => '',
+      );
+      if (petName.isEmpty) {
+        _addAiMessage(
+            '❌ Nincs "${cmd.petName}" nevű kisállat. Elérhető: ${pets.isEmpty ? '-' : pets.join(', ')}');
+        return;
+      }
+
+      final category = fallbackCategory('not_understood', cmd.description);
+
+      // Egyetlen írás, Timestamp dátummal (a feladatlista ezt várja).
       await FirebaseFirestore.instance.collection('tasks').add({
         'userId': user.uid,
-        'description': description,
-        'date': date,
+        'householdId': householdId,
+        'description': cmd.description,
+        'date': Timestamp.fromDate(cmd.date),
         'petName': petName,
-        'type': 'general',
+        'type': category,
+        'xpReward': xpForCategory(category),
         'completed': false,
       });
 
-      await FirebaseFirestore.instance
-          .collection('users')
-          .doc(user.uid)
-          .get()
-          .then((d) async {
-        final householdId = (d.data()?['householdId'] as String?) ?? user.uid;
-        await FirebaseFirestore.instance.collection('tasks').doc().set({
-          'userId': user.uid,
-          'householdId': householdId,
-          'description': description,
-          'date': date,
-          'petName': petName,
-          'type': 'general',
-          'completed': false,
-        });
-      });
-
-      setState(() {
-        _messages.add({
-          'sender': 'ai',
-          'text':
-              '✅ Feladat hozzáadva: "$description" - $petName számára, dátum: $date.',
-        });
-      });
+      final d = cmd.date;
+      final dateStr =
+          '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+      _addAiMessage(
+          '✅ Feladat hozzáadva: "${cmd.description}" - $petName számára, dátum: $dateStr.');
     } catch (e) {
-      AppToast.error(context, 'Failed to add task');
+      if (mounted) AppToast.error(context, 'Failed to add task');
     }
   }
 
   void _handleCommand(String command) {
-    if (command.startsWith('/addtask')) {
-      final parts = command.replaceFirst('/addtask', '').trim().split(' ');
-      if (parts.length >= 3) {
-        final description = parts.sublist(0, parts.length - 2).join(' ');
-        final date = parts[parts.length - 2];
-        final petName = parts.last;
-        _addTask(description, date, petName);
-      } else {
-        setState(() {
-          _messages.add({
-            'sender': 'ai',
-            'text':
-                '❌ Helytelen formátum. Használd így: /addtask [leírás] [dátum] [kisállat neve]',
-          });
-        });
-      }
+    final cmd = parseAddTaskCommand(command);
+    if (cmd != null) {
+      _addTask(cmd);
+    } else {
+      _addAiMessage(
+          '❌ Helytelen formátum. Használd így: /addtask [leírás] [dátum: ÉÉÉÉ-HH-NN / ma / holnap] [kisállat neve]');
     }
   }
 
   void _sendMessage() async {
-    if (_messageController.text.isEmpty) return;
-
-    final userMessage = _messageController.text;
+    final userMessage = _messageController.text.trim();
+    if (userMessage.isEmpty || _isTyping) return;
 
     setState(() {
       _messages.add({
@@ -222,19 +223,19 @@ class _ChatPageState extends State<ChatPage> with TickerProviderStateMixin {
   }
 
   Future<String> _sendMessageToAI(String userMessage) async {
-    final url = Uri.parse('https://petpalchat-md6ydt4via-uc.a.run.app');
-
     final response = await http.post(
-      url,
-      headers: {'Content-Type': 'application/json; charset=UTF-8'},
+      Uri.parse(PetPalApi.chatUrl),
+      headers: await PetPalApi.authHeaders(),
       body: jsonEncode({'message': userMessage}),
     );
 
     if (response.statusCode == 200) {
       final data = jsonDecode(utf8.decode(response.bodyBytes));
-      return data['reply'] as String;
+      return (data['reply'] ?? '').toString();
+    } else if (response.statusCode == 503) {
+      return '⚠️ Az AI asszisztens jelenleg nem elérhető. Próbáld újra később.';
     } else {
-      throw Exception('Failed to fetch AI response');
+      throw Exception('Failed to fetch AI response (${response.statusCode})');
     }
   }
 
@@ -333,7 +334,7 @@ class _ChatPageState extends State<ChatPage> with TickerProviderStateMixin {
         child: Row(
           children: [
             GestureDetector(
-              onTap: () => Navigator.pop(context),
+              onTap: () => goBackOrHome(context),
               child: Container(
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
@@ -639,7 +640,7 @@ class _ChatPageState extends State<ChatPage> with TickerProviderStateMixin {
                   child: Row(
                     children: [
                       GestureDetector(
-                        onTap: () => Navigator.pop(context),
+                        onTap: () => goBackOrHome(context),
                         child: Container(
                           padding: const EdgeInsets.all(10),
                           decoration: BoxDecoration(
@@ -707,7 +708,8 @@ class _ChatPageState extends State<ChatPage> with TickerProviderStateMixin {
                           ).animate().fadeIn(delay: 300.ms),
                           const SizedBox(height: 40),
                           AnimatedPressButton(
-                            onPressed: () {},
+                            onPressed: () => AppToast.info(context,
+                                'Premium is activated by the PetPal team. Please contact support.'),
                             gradient: const LinearGradient(
                               colors: [Color(0xFFFFD700), Color(0xFFFFA500)],
                             ),
@@ -759,14 +761,7 @@ class _ChatPageState extends State<ChatPage> with TickerProviderStateMixin {
       ),
       child: SafeArea(
         child: Footer(
-          onTabSelected: (index) {
-            if (index == 0) {
-              Navigator.pushReplacement(
-                context,
-                FadePageRoute(page: HomePage(currentLanguage: 'hu')),
-              );
-            }
-          },
+          onTabSelected: (index) {},
           currentIndex: 1,
         ),
       ),

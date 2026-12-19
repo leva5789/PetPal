@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'app_theme.dart';
 
 class AppToast {
@@ -110,11 +111,4 @@ enum ToastType {
   final Color color;
 
   const ToastType(this.icon, this.color);
-}
-
-class FirebaseAuthException implements Exception {
-  final String code;
-  final String? message;
-
-  FirebaseAuthException(this.code, [this.message]);
 }

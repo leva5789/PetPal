@@ -7,6 +7,8 @@ import 'dart:convert';
 import 'app_theme.dart';
 import 'app_toast.dart';
 import 'widgets/premium_widgets.dart';
+import 'utils/api.dart';
+import 'utils/task_logic.dart';
 
 class NewTaskFormPage extends StatefulWidget {
   @override
@@ -23,8 +25,13 @@ class _NewTaskFormPageState extends State<NewTaskFormPage> {
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
 
-  static const String _categorizeFunctionUrl =
-      'https://categorizetask-md6ydt4via-uc.a.run.app';
+  late final Future<List<String>> _petsFuture = _getUserPets();
+
+  @override
+  void dispose() {
+    _descriptionController.dispose();
+    super.dispose();
+  }
 
   Future<String?> _getHouseholdId(String uid) async {
     final doc = await _firestore.collection('users').doc(uid).get();
@@ -48,7 +55,15 @@ class _NewTaskFormPageState extends State<NewTaskFormPage> {
             .where('userId', isEqualTo: user.uid)
             .get();
       }
-      return petQuery.docs.map((doc) => doc['name'] as String).toList();
+      // Egyedi, nem üres nevek: két azonos nevű kisállat ne okozzon
+      // DropdownButton hibát ("exactly one item with value").
+      final names = <String>{};
+      for (final doc in petQuery.docs) {
+        final data = doc.data() as Map<String, dynamic>;
+        final name = (data['name'] ?? '').toString();
+        if (name.isNotEmpty) names.add(name);
+      }
+      return names.toList();
     }
     return [];
   }
@@ -56,8 +71,8 @@ class _NewTaskFormPageState extends State<NewTaskFormPage> {
   Future<String> _categorizeTask(String description) async {
     try {
       final response = await http.post(
-        Uri.parse(_categorizeFunctionUrl),
-        headers: {'Content-Type': 'application/json'},
+        Uri.parse(PetPalApi.categorizeUrl),
+        headers: await PetPalApi.authHeaders(),
         body: jsonEncode({'description': description}),
       );
 
@@ -69,7 +84,7 @@ class _NewTaskFormPageState extends State<NewTaskFormPage> {
         }
       }
     } catch (e) {
-      print('categorizeTask exception: $e');
+      debugPrint('categorizeTask exception: $e');
     }
     return 'not_understood';
   }
@@ -87,65 +102,42 @@ class _NewTaskFormPageState extends State<NewTaskFormPage> {
         description.isNotEmpty) {
       setState(() => _isSubmitting = true);
 
-      String? householdId = await _getHouseholdId(user.uid);
+      try {
+        String? householdId = await _getHouseholdId(user.uid);
 
-      final finalDateTime = DateTime(
-        _selectedDate!.year,
-        _selectedDate!.month,
-        _selectedDate!.day,
-        _selectedTime!.hour,
-        _selectedTime!.minute,
-      );
+        final finalDateTime = DateTime(
+          _selectedDate!.year,
+          _selectedDate!.month,
+          _selectedDate!.day,
+          _selectedTime!.hour,
+          _selectedTime!.minute,
+        );
 
-      final type = await _categorizeTask(description);
+        // AI kategória (walk, vet, feeding, ...) → ha nem értette, kulcsszavas tartalék.
+        final aiCategory = await _categorizeTask(description);
+        final category = fallbackCategory(aiCategory, description);
+        final xpReward = xpForCategory(category);
 
-      int xpReward = 20;
-      String cleanType = type.toLowerCase().trim();
-
-      if (cleanType == 'not_understood' || cleanType == 'other') {
-        final lowerDesc = description.toLowerCase();
-        if (lowerDesc.contains('séta') ||
-            lowerDesc.contains('walk') ||
-            lowerDesc.contains('futás') ||
-            lowerDesc.contains('játék')) {
-          cleanType = 'activity';
-        } else if (lowerDesc.contains('etet') ||
-            lowerDesc.contains('food') ||
-            lowerDesc.contains('víz') ||
-            lowerDesc.contains('táp')) {
-          cleanType = 'food';
-        } else if (lowerDesc.contains('orvos') ||
-            lowerDesc.contains('oltás') ||
-            lowerDesc.contains('gyógyszer') ||
-            lowerDesc.contains('vet')) {
-          cleanType = 'health';
+        await _firestore.collection('tasks').add({
+          'userId': user.uid,
+          'householdId': householdId ?? user.uid,
+          'description': description,
+          'type': category,
+          'xpReward': xpReward,
+          'date': Timestamp.fromDate(finalDateTime),
+          'petName': _selectedPet,
+          'completed': false,
+        });
+      } catch (e) {
+        debugPrint('Failed to add task: $e');
+        if (mounted) {
+          setState(() => _isSubmitting = false);
+          AppToast.error(context, 'Failed to add task. Please try again.');
         }
+        return;
       }
 
-      switch (cleanType) {
-        case 'food':
-          xpReward = 10;
-          break;
-        case 'activity':
-          xpReward = 50;
-          break;
-        case 'health':
-          xpReward = 100;
-          break;
-      }
-
-      await _firestore.collection('tasks').add({
-        'userId': user.uid,
-        'householdId': householdId ?? user.uid,
-        'description': description,
-        'type': cleanType,
-        'xpReward': xpReward,
-        'date': finalDateTime,
-        'petName': _selectedPet,
-        'completed': false,
-      });
-
-      if (context.mounted) Navigator.pop(context);
+      if (mounted) Navigator.pop(context);
     } else {
       AppToast.warning(context, 'Please fill all fields');
     }
@@ -474,7 +466,7 @@ class _NewTaskFormPageState extends State<NewTaskFormPage> {
 
   Widget _buildPetDropdown(bool isDark) {
     return FutureBuilder<List<String>>(
-      future: _getUserPets(),
+      future: _petsFuture,
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return Container(
@@ -503,6 +495,12 @@ class _NewTaskFormPageState extends State<NewTaskFormPage> {
         }
 
         final petNames = snapshot.data ?? [];
+        if (petNames.isEmpty) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 8),
+            child: Text('Add a pet first to create tasks.'),
+          );
+        }
         return DropdownButtonFormField<String>(
           value: _selectedPet,
           style: TextStyle(

@@ -46,8 +46,17 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     super.dispose();
   }
 
+  static const Map<String, String> _defaultLabels = {
+    'full_name_label': 'Full Name',
+    'username_label': 'Username',
+    'email_label': 'Email',
+    'password_label': 'Password',
+    'confirm_password_label': 'Confirm Password',
+    'register_button': 'Register',
+  };
+
   String translate(String key) {
-    return widget.translations[key] ?? key;
+    return widget.translations[key] ?? _defaultLabels[key] ?? key;
   }
 
   void _register() async {
@@ -86,6 +95,8 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
       );
 
       String userId = userCredential.user!.uid;
+      // A Beállítások oldal a displayName-et mutatja – állítsuk be.
+      await userCredential.user!.updateDisplayName(fullName);
 
       await _firestore.collection('users').doc(userId).set({
         'id': userId,

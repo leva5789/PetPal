@@ -3,6 +3,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'app_theme.dart';
+import 'utils/api.dart';
 
 class PetPublicProfilePage extends StatefulWidget {
   final String petId;
@@ -137,8 +138,9 @@ class _PetPublicProfilePageState extends State<PetPublicProfilePage> {
     }
 
     final petName = _petData!['name'] ?? 'Unknown Pet';
-    final petImage =
-        _petData!['profilePictureUrl'] ?? 'https://via.placeholder.com/300';
+    final petImage = _petData!['imageUrl'] ??
+        _petData!['profilePictureUrl'] ??
+        defaultPetImageUrl;
     final breed = _petData!['breed'] ?? 'Unknown';
     final gender = _petData!['gender'] ?? 'Unknown';
     final dob = _petData!['dob'] as String?;

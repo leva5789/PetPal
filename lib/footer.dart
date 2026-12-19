@@ -7,6 +7,20 @@ import 'homepage.dart';
 import 'app_theme.dart';
 import 'widgets/premium_widgets.dart';
 
+/// Vissza gomb a láblécből elért oldalakon: ezek `pushReplacement`-tel nyílnak,
+/// ezért ha nincs hova visszalépni, a főoldalra navigál (különben üres,
+/// fekete képernyő maradna).
+void goBackOrHome(BuildContext context) {
+  final navigator = Navigator.of(context);
+  if (navigator.canPop()) {
+    navigator.pop();
+  } else {
+    navigator.pushReplacement(
+      FadePageRoute(page: HomePage(currentLanguage: 'en')),
+    );
+  }
+}
+
 class Footer extends StatelessWidget {
   final Function(int) onTabSelected;
   final int currentIndex;
@@ -125,7 +139,7 @@ class Footer extends StatelessWidget {
     Widget page;
     switch (index) {
       case 0:
-        page = HomePage(currentLanguage: 'hu');
+        page = HomePage(currentLanguage: 'en');
         break;
       case 1:
         page = ChatPage();

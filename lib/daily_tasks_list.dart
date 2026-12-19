@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:intl/intl.dart';
 import 'app_toast.dart';
+import 'utils/task_logic.dart';
 
 class DailyTasksList extends StatefulWidget {
   final String? householdId;
@@ -16,6 +16,20 @@ class DailyTasksList extends StatefulWidget {
 class _DailyTasksListState extends State<DailyTasksList> {
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+
+  Stream<QuerySnapshot>? _taskStream;
+  String? _streamHouseholdId;
+
+  Stream<QuerySnapshot> _tasksFor(String householdId) {
+    if (_taskStream == null || _streamHouseholdId != householdId) {
+      _streamHouseholdId = householdId;
+      _taskStream = _firestore
+          .collection('tasks')
+          .where('householdId', isEqualTo: householdId)
+          .snapshots();
+    }
+    return _taskStream!;
+  }
 
   void _updateTaskCompletion(
       String taskId, bool isCompleted, int xpReward) async {
@@ -40,7 +54,7 @@ class _DailyTasksListState extends State<DailyTasksList> {
           int currentXp = 0;
           if (userData is Map<String, dynamic> &&
               userData.containsKey('totalXp')) {
-            currentXp = (userData['totalXp'] as num).toInt();
+            currentXp = parseXp(userData['totalXp'], fallback: 0);
           }
 
           if (isCompleted) {
@@ -59,7 +73,7 @@ class _DailyTasksListState extends State<DailyTasksList> {
         }
       });
     } catch (e) {
-      AppToast.error(context, 'Failed to update task');
+      if (mounted) AppToast.error(context, 'Failed to update task');
     }
   }
 
@@ -67,17 +81,17 @@ class _DailyTasksListState extends State<DailyTasksList> {
   Widget build(BuildContext context) {
     final user = _auth.currentUser;
 
-    final targetHouseholdId = widget.householdId ?? user?.uid;
+    final targetHouseholdId =
+        (widget.householdId == null || widget.householdId!.isEmpty)
+            ? user?.uid
+            : widget.householdId;
 
     if (user == null || targetHouseholdId == null) {
       return const Center(child: Text('Please log in'));
     }
 
     return StreamBuilder<QuerySnapshot>(
-      stream: _firestore
-          .collection('tasks')
-          .where('householdId', isEqualTo: targetHouseholdId)
-          .snapshots(),
+      stream: _tasksFor(targetHouseholdId),
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Center(child: CircularProgressIndicator());
@@ -91,14 +105,20 @@ class _DailyTasksListState extends State<DailyTasksList> {
             return data;
           }).toList();
 
-          DateTime currentDate = DateTime.now();
-          final String todayStr = DateFormat('yyyy-MM-dd').format(currentDate);
+          final now = DateTime.now();
 
+          // A dátum lehet Timestamp vagy (régi chat-feladatoknál) szöveg is;
+          // a hibás dátumú feladatokat kihagyjuk ahelyett, hogy összeomlana a lista.
           final todaysTasks = tasks.where((task) {
-            if (task['date'] == null) return false;
-            final DateTime taskDate = (task['date'] as Timestamp).toDate();
-            return DateFormat('yyyy-MM-dd').format(taskDate) == todayStr;
-          }).toList();
+            final taskDate = parseTaskDate(task['date']);
+            if (taskDate == null) return false;
+            task['_parsedDate'] = taskDate;
+            return isSameDay(taskDate, now);
+          }).toList()
+            ..sort((a, b) => (a['_parsedDate'] as DateTime)
+                .compareTo(b['_parsedDate'] as DateTime));
+          final openTasks =
+              todaysTasks.where((task) => task['completed'] != true).toList();
 
           int completedCount =
               todaysTasks.where((task) => task['completed'] == true).length;
@@ -127,21 +147,20 @@ class _DailyTasksListState extends State<DailyTasksList> {
                 ),
               ),
               Expanded(
-                child: todaysTasks.isEmpty
-                    ? const Center(child: Text('No tasks for today'))
+                child: openTasks.isEmpty
+                    ? Center(
+                        child: Text(todaysTasks.isEmpty
+                            ? 'No tasks for today'
+                            : 'All tasks done for today! 🎉'))
                     : ListView.builder(
-                        itemCount: todaysTasks.length,
+                        itemCount: openTasks.length,
                         itemBuilder: (context, index) {
-                          final task = todaysTasks[index];
-                          final date = (task['date'] as Timestamp).toDate();
+                          final task = openTasks[index];
+                          final date = task['_parsedDate'] as DateTime;
                           final formattedDate =
                               '${date.month}-${date.day} ${date.hour}:${date.minute.toString().padLeft(2, '0')}';
 
-                          if (task['completed'] == true) {
-                            return Container();
-                          }
-
-                          final int xpReward = (task['xpReward'] as int?) ?? 20;
+                          final int xpReward = parseXp(task['xpReward']);
 
                           return Card(
                             margin: const EdgeInsets.symmetric(vertical: 8),
@@ -152,7 +171,9 @@ class _DailyTasksListState extends State<DailyTasksList> {
                                     MainAxisAlignment.spaceBetween,
                                 children: [
                                   Text(formattedDate),
-                                  Column(
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
                                     children: [
@@ -173,6 +194,7 @@ class _DailyTasksListState extends State<DailyTasksList> {
                                             fontWeight: FontWeight.bold),
                                       ),
                                     ],
+                                  ),
                                   ),
                                   Checkbox(
                                     value: task['completed'] ?? false,

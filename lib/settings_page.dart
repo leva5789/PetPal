@@ -44,21 +44,35 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> _saveThemePreference(bool isDark) async {
     final user = _auth.currentUser;
     if (user != null) {
-      await _firestore.collection('users').doc(user.uid).update({
-        'themePreference': isDark ? 'dark' : 'light',
-      });
+      try {
+        await _firestore.collection('users').doc(user.uid).update({
+          'themePreference': isDark ? 'dark' : 'light',
+        });
+      } catch (e) {
+        debugPrint('Failed to save theme preference: $e');
+      }
     }
   }
 
   Future<void> _kickMember(String memberId, String memberName) async {
     try {
-      await _firestore.collection('users').doc(memberId).update({
+      // A kirúgott tag kisállatai vele együtt visszakerülnek a saját háztartásába.
+      final memberPets = await _firestore
+          .collection('pets')
+          .where('userId', isEqualTo: memberId)
+          .get();
+      final batch = _firestore.batch();
+      for (final pet in memberPets.docs) {
+        batch.update(pet.reference, {'householdId': memberId});
+      }
+      batch.update(_firestore.collection('users').doc(memberId), {
         'householdId': memberId,
       });
+      await batch.commit();
       if (mounted) {
         AppToast.success(context, '$memberName removed from household');
+        setState(() {});
       }
-      setState(() {});
     } catch (e) {
       if (mounted) {
         AppToast.error(context, 'Failed to remove member');
@@ -243,7 +257,9 @@ class _SettingsPageState extends State<SettingsPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  user?.displayName ?? 'User',
+                  (user?.displayName?.isNotEmpty ?? false)
+                      ? user!.displayName!
+                      : (user?.email?.split('@').first ?? 'User'),
                   style: const TextStyle(
                     fontSize: 20,
                     fontWeight: FontWeight.bold,
@@ -264,8 +280,8 @@ class _SettingsPageState extends State<SettingsPage> {
                   builder: (context, snapshot) {
                     if (!snapshot.hasData) return const SizedBox();
                     final data = snapshot.data!.data() as Map<String, dynamic>?;
-                    final int totalXp = (data?['totalXp'] as int?) ?? 0;
-                    final int level = (data?['level'] as int?) ?? 1;
+                    final int totalXp = (data?['totalXp'] as num?)?.toInt() ?? 0;
+                    final int level = (data?['level'] as num?)?.toInt() ?? 1;
                     final int currentLevelXp = totalXp % 1000;
                     final double progress = currentLevelXp / 1000.0;
 
@@ -612,9 +628,18 @@ class _SettingsPageState extends State<SettingsPage> {
     return AnimatedCard(
       onTap: () async {
         try {
-          final googleSignIn = GoogleSignIn();
-          if (await googleSignIn.isSignedIn()) {
-            await googleSignIn.signOut();
+          // A Google kijelentkezés weben kliens-azonosító nélkül hibát dob –
+          // ez ne akadályozza meg a Firebase kijelentkezést.
+          try {
+            final googleSignIn = GoogleSignIn(
+              clientId:
+                  '669877264006-mld2lv5k7te4rjh3a5v74lploogvihk0.apps.googleusercontent.com',
+            );
+            if (await googleSignIn.isSignedIn()) {
+              await googleSignIn.signOut();
+            }
+          } catch (e) {
+            debugPrint('Google sign-out skipped: $e');
           }
 
           await _auth.signOut();
@@ -740,8 +765,9 @@ class _SettingsPageState extends State<SettingsPage> {
                     child: ElevatedButton(
                       onPressed: () async {
                         await Clipboard.setData(ClipboardData(text: id));
-                        Navigator.pop(context);
-                        AppToast.info(context, 'ID copied!');
+                        if (context.mounted) Navigator.pop(context);
+                        // A dialógus contextje bezárás után már nem használható.
+                        if (mounted) AppToast.info(this.context, 'ID copied!');
                       },
                       style: ElevatedButton.styleFrom(
                         backgroundColor: AppTheme.mint,
@@ -847,15 +873,23 @@ class _SettingsPageState extends State<SettingsPage> {
                             setState(() => isLoading = true);
 
                             try {
+                              if (newId == user.uid) {
+                                Navigator.pop(context);
+                                AppToast.warning(this.context,
+                                    'This is your own household ID');
+                                return;
+                              }
                               final targetUserDoc = await _firestore
                                   .collection('users')
                                   .doc(newId)
                                   .get();
 
                               if (!targetUserDoc.exists) {
-                                Navigator.pop(context);
-                                AppToast.error(
-                                    context, 'Household ID not found');
+                                if (context.mounted) Navigator.pop(context);
+                                if (mounted) {
+                                  AppToast.error(
+                                      this.context, 'Household ID not found');
+                                }
                                 return;
                               }
 
@@ -866,13 +900,31 @@ class _SettingsPageState extends State<SettingsPage> {
                                 'householdId': newId,
                               });
 
-                              Navigator.pop(context);
-                              AppToast.success(context, 'Joined household!');
-                              this.setState(() {});
+                              // A saját kisállatok is költözzenek az új háztartásba,
+                              // különben eltűnnének a főoldalról.
+                              final myPets = await _firestore
+                                  .collection('pets')
+                                  .where('userId', isEqualTo: user.uid)
+                                  .get();
+                              final batch = _firestore.batch();
+                              for (final pet in myPets.docs) {
+                                batch.update(
+                                    pet.reference, {'householdId': newId});
+                              }
+                              await batch.commit();
+
+                              if (context.mounted) Navigator.pop(context);
+                              if (mounted) {
+                                AppToast.success(
+                                    this.context, 'Joined household!');
+                                this.setState(() {});
+                              }
                             } catch (e) {
-                              Navigator.pop(context);
-                              AppToast.error(
-                                  context, 'Failed to join household');
+                              if (context.mounted) Navigator.pop(context);
+                              if (mounted) {
+                                AppToast.error(
+                                    this.context, 'Failed to join household');
+                              }
                             }
                           },
                           style: ElevatedButton.styleFrom(

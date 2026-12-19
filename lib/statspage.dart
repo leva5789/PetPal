@@ -6,6 +6,7 @@ import 'footer.dart';
 import 'weightstats.dart';
 import 'app_theme.dart';
 import 'widgets/premium_widgets.dart';
+import 'utils/api.dart';
 
 class StatsPage extends StatefulWidget {
   @override
@@ -164,7 +165,7 @@ class _StatsPageState extends State<StatsPage> {
       child: Row(
         children: [
           GestureDetector(
-            onTap: () => Navigator.pop(context),
+            onTap: () => goBackOrHome(context),
             child: Container(
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
@@ -214,7 +215,7 @@ class _StatsPageState extends State<StatsPage> {
     final petName = pet['name'] ?? 'Unnamed';
     final petWeight = double.tryParse(pet['weight']?.toString() ?? '0') ?? 0.0;
     final petPicture =
-        pet['profilePictureUrl'] ?? 'https://via.placeholder.com/150';
+        pet['imageUrl'] ?? pet['profilePictureUrl'] ?? defaultPetImageUrl;
 
     return GestureDetector(
       onTap: () async {
@@ -253,7 +254,7 @@ class _StatsPageState extends State<StatsPage> {
                 gradient: AppTheme.mintGradient,
               ),
               child: Hero(
-                tag: 'pet_img_$petName',
+                tag: 'pet_img_${pet['id']}',
                 child: CircleAvatar(
                   radius: 35,
                   backgroundColor: isDark ? AppTheme.darkCard : Colors.white,

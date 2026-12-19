@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'app_toast.dart';
+import 'login_screen.dart';
+import 'utils/api.dart';
 
 class AdminDashboardScreen extends StatefulWidget {
   const AdminDashboardScreen({super.key});
@@ -79,13 +82,17 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 final newUsername = usernameController.text.trim();
                 final newEmail = emailController.text.trim();
 
-                await _firestore.collection('users').doc(userId).update({
-                  'username': newUsername,
-                  'email': newEmail,
-                  'isPremium': premiumValue,
-                });
+                try {
+                  await _firestore.collection('users').doc(userId).update({
+                    'username': newUsername,
+                    'email': newEmail,
+                    'isPremium': premiumValue,
+                  });
+                } catch (e) {
+                  if (mounted) AppToast.error(this.context, 'Failed to save user');
+                }
 
-                Navigator.pop(context);
+                if (context.mounted) Navigator.pop(context);
               },
               child: const Text('Save'),
             ),
@@ -149,11 +156,9 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
 
         final imageUrl =
             (petData['imageUrl'] ?? petData['profilePictureUrl']) as String?;
-        if (imageUrl != null &&
-            imageUrl.isNotEmpty &&
-            imageUrl.contains('firebase_storage')) {
+        if (isFirebaseStorageUrl(imageUrl)) {
           try {
-            await FirebaseStorage.instance.refFromURL(imageUrl).delete();
+            await FirebaseStorage.instance.refFromURL(imageUrl!).delete();
           } catch (e) {
             debugPrint('Error deleting pet image: $e');
           }
@@ -177,6 +182,20 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Admin Dashboard'),
+        actions: [
+          IconButton(
+            tooltip: 'Log out',
+            icon: const Icon(Icons.logout),
+            onPressed: () async {
+              await FirebaseAuth.instance.signOut();
+              if (!mounted) return;
+              Navigator.of(context).pushAndRemoveUntil(
+                MaterialPageRoute(builder: (_) => LoginScreen()),
+                (route) => false,
+              );
+            },
+          ),
+        ],
       ),
       body: StreamBuilder<QuerySnapshot>(
         stream: _firestore.collection('users').snapshots(),
@@ -285,6 +304,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                       color: Colors.red),
                                   onPressed: () async {
                                     await petDoc.reference.delete();
+                                    if (mounted) setState(() {});
                                   },
                                 ),
                               );

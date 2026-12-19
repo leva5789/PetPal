@@ -12,6 +12,7 @@ import 'app_toast.dart';
 import 'footer.dart';
 import 'widgets/premium_widgets.dart';
 import 'new_pet_form_page.dart';
+import 'utils/api.dart';
 
 class MilestonesPage extends StatefulWidget {
   const MilestonesPage({super.key});
@@ -30,8 +31,7 @@ class _MilestonesPageState extends State<MilestonesPage> {
   final FirebaseStorage _storage = FirebaseStorage.instance;
   final ImagePicker _picker = ImagePicker();
 
-  static const String _storageProxyUrl =
-      'https://getstorageimage-md6ydt4via-uc.a.run.app';
+  static const String _storageProxyUrl = PetPalApi.storageProxyUrl;
 
   @override
   void initState() {
@@ -312,7 +312,8 @@ class _MilestonesPageState extends State<MilestonesPage> {
                                     'milestone_images/$_selectedPetId/$fileName';
                                 final ref = _storage.ref().child(storagePath);
 
-                                await ref.putData(selectedImageBytes!);
+                                await ref.putData(selectedImageBytes!,
+                                    SettableMetadata(contentType: 'image/jpeg'));
                                 imageUrl = await ref.getDownloadURL();
                               }
 
@@ -333,8 +334,10 @@ class _MilestonesPageState extends State<MilestonesPage> {
 
                               if (mounted) Navigator.pop(context);
                             } catch (e) {
-                              print("Error uploading: $e");
+                              debugPrint("Error uploading: $e");
                               setDialogState(() => isUploading = false);
+                              AppToast.error(
+                                  context, 'Failed to save memory. Please try again.');
                             }
                           },
                           child: Container(
@@ -574,8 +577,9 @@ class _MilestonesPageState extends State<MilestonesPage> {
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
                       image: DecorationImage(
-                        image: NetworkImage(data['profilePictureUrl'] ??
-                            'https://via.placeholder.com/150'),
+                        image: NetworkImage(data['imageUrl'] ??
+                            data['profilePictureUrl'] ??
+                            defaultPetImageUrl),
                         fit: BoxFit.cover,
                       ),
                     ),
