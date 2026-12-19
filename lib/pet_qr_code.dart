@@ -2,12 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:flutter_animate/flutter_animate.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'dart:ui' as ui;
-import 'dart:typed_data';
 import 'app_theme.dart';
 
-import 'dart:html' as html if (dart.library.io) 'dart:io';
+import 'utils/file_download_stub.dart'
+    if (dart.library.html) 'utils/file_download_web.dart' as downloader;
 
 class PetQRCodeDialog extends StatefulWidget {
   final String petId;
@@ -82,27 +81,23 @@ class _PetQRCodeDialogState extends State<PetQRCodeDialog> {
 
       final pngBytes = byteData.buffer.asUint8List();
 
-      if (kIsWeb) {
-        _downloadOnWeb(pngBytes);
+      final safeName = widget.petName.replaceAll(RegExp(r'[^\w\-]+'), '_');
+      final ok =
+          downloader.downloadBytes(pngBytes, '${safeName}_qr_code.png', 'image/png');
+      if (ok) {
+        _showSuccessMessage('QR code downloaded!');
       } else {
-        _showSuccessMessage('QR code ready for download');
+        // Mobilon nincs böngészős letöltés: a kódot képernyőképpel vagy
+        // a webes verzióból lehet elmenteni.
+        _showErrorMessage(
+            'Saving is only available in the web version. Take a screenshot instead.');
       }
     } catch (e) {
       debugPrint('Error saving QR code: $e');
       _showErrorMessage('Failed to save QR code');
     } finally {
-      setState(() => _isSaving = false);
+      if (mounted) setState(() => _isSaving = false);
     }
-  }
-
-  void _downloadOnWeb(Uint8List bytes) {
-    final blob = html.Blob([bytes], 'image/png');
-    final url = html.Url.createObjectUrlFromBlob(blob);
-    final anchor = html.AnchorElement(href: url)
-      ..setAttribute('download', '${widget.petName}_qr_code.png')
-      ..click();
-    html.Url.revokeObjectUrl(url);
-    _showSuccessMessage('QR code downloaded!');
   }
 
   void _showSuccessMessage(String message) {

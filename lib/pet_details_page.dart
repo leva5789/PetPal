@@ -9,6 +9,7 @@ import 'package:intl/intl.dart';
 import 'app_theme.dart';
 import 'app_toast.dart';
 import 'widgets/premium_widgets.dart';
+import 'utils/api.dart';
 
 class PetDetailsPage extends StatefulWidget {
   final String petId;
@@ -38,6 +39,7 @@ class _PetDetailsPageState extends State<PetDetailsPage> {
   String? _imageUrl;
   String? _breed;
   String? _originalName;
+  String? _householdId;
   Uint8List? _imageBytes;
 
   Map<String, String> _translations = {};
@@ -58,7 +60,8 @@ class _PetDetailsPageState extends State<PetDetailsPage> {
       if (doc.exists && doc.data() != null) {
         if (mounted) {
           setState(() {
-            _translations = Map<String, String>.from(doc.data() as Map);
+            _translations = (doc.data() as Map).map(
+              (k, v) => MapEntry(k.toString(), v.toString()));
           });
         }
       }
@@ -67,8 +70,19 @@ class _PetDetailsPageState extends State<PetDetailsPage> {
     }
   }
 
+  // Ha a Firestore-ban nincs fordítás, ne nyers kulcs jelenjen meg.
+  static const Map<String, String> _defaultLabels = {
+    'pet_details': 'Pet Details',
+    'pet_name': 'Pet Name',
+    'date_of_birth': 'Date of Birth',
+    'weight': 'Weight',
+    'breed': 'Breed',
+    'delete': 'Delete',
+    'save': 'Save',
+  };
+
   String translate(String key) {
-    return _translations[key] ?? key;
+    return _translations[key] ?? _defaultLabels[key] ?? key;
   }
 
   Future<void> _loadPetDetails() async {
@@ -79,6 +93,7 @@ class _PetDetailsPageState extends State<PetDetailsPage> {
       if (petDoc.exists && petDoc.data() != null) {
         final petData = petDoc.data() as Map<String, dynamic>;
 
+        if (!mounted) return;
         setState(() {
           _nameController.text = petData['name']?.toString() ?? '';
           _originalName = petData['name']?.toString();
@@ -88,26 +103,36 @@ class _PetDetailsPageState extends State<PetDetailsPage> {
           _imageUrl =
               (petData['imageUrl'] ?? petData['profilePictureUrl'])?.toString();
           _breed = petData['breed']?.toString();
+          _householdId = petData['householdId']?.toString();
           _isLoading = false;
         });
       } else {
+        if (!mounted) return;
         setState(() => _isLoading = false);
-        if (mounted) {
+        {
           AppToast.error(context, 'Pet not found');
         }
       }
     } catch (e) {
+      if (!mounted) return;
       setState(() => _isLoading = false);
-      if (mounted) {
+      {
         AppToast.error(context, 'Failed to load pet details');
       }
     }
   }
 
   Future<void> _pickImage() async {
-    final result = await FilePicker.platform.pickFiles(type: FileType.image);
+    // withData: true nélkül Androidon/iOS-en a bytes mindig null.
+    final result = await FilePicker.platform
+        .pickFiles(type: FileType.image, withData: true);
 
-    if (result != null && result.files.single.bytes != null) {
+    if (result == null) return;
+    if (result.files.single.bytes == null) {
+      if (mounted) AppToast.error(context, 'Could not read the selected image');
+      return;
+    }
+    {
       setState(() {
         _imageBytes = result.files.single.bytes;
       });
@@ -123,18 +148,30 @@ class _PetDetailsPageState extends State<PetDetailsPage> {
           '${widget.petId}_${DateTime.now().millisecondsSinceEpoch}.jpg';
       final storageRef = _storage.ref().child('pet_images/$fileName');
 
-      final uploadTask = storageRef.putData(_imageBytes!);
+      final uploadTask = storageRef.putData(
+          _imageBytes!, SettableMetadata(contentType: 'image/jpeg'));
       final taskSnapshot = await uploadTask;
       final downloadUrl = await taskSnapshot.ref.getDownloadURL();
 
-      setState(() {
-        _imageUrl = downloadUrl;
+      final oldUrl = _imageUrl;
+      if (mounted) {
+        setState(() {
+          _imageUrl = downloadUrl;
+        });
+      }
+
+      // Mindkét mezőt frissítjük: a főoldal, a QR-kártya és a nyilvános
+      // profil a profilePictureUrl-t is olvassa.
+      await _firestore.collection('pets').doc(widget.petId).update({
+        'imageUrl': downloadUrl,
+        'profilePictureUrl': downloadUrl,
       });
 
-      await _firestore
-          .collection('pets')
-          .doc(widget.petId)
-          .update({'imageUrl': downloadUrl});
+      if (isFirebaseStorageUrl(oldUrl) && oldUrl != downloadUrl) {
+        try {
+          await _storage.refFromURL(oldUrl!).delete();
+        } catch (_) {}
+      }
 
       if (mounted) {
         AppToast.success(context, 'Photo uploaded!');
@@ -173,11 +210,7 @@ class _PetDetailsPageState extends State<PetDetailsPage> {
         });
 
         if (user != null && _originalName != null && name != _originalName) {
-          final tasksQuery = await _firestore
-              .collection('tasks')
-              .where('userId', isEqualTo: user.uid)
-              .where('petName', isEqualTo: _originalName)
-              .get();
+          final tasksQuery = await _tasksOfThisPet(user.uid);
 
           for (final doc in tasksQuery.docs) {
             batch.update(doc.reference, {'petName': name});
@@ -186,9 +219,8 @@ class _PetDetailsPageState extends State<PetDetailsPage> {
 
         await batch.commit();
 
-        setState(() => _originalName = name);
-
         if (!mounted) return;
+        setState(() => _originalName = name);
 
         AppToast.success(context, 'Pet updated!');
         Navigator.pop(context);
@@ -202,6 +234,40 @@ class _PetDetailsPageState extends State<PetDetailsPage> {
     }
   }
 
+  /// A kisállathoz tartozó feladatok (a háztartás összes tagjától).
+  Future<QuerySnapshot> _tasksOfThisPet(String uid) {
+    final query = _firestore.collection('tasks');
+    final hId = _householdId;
+    return (hId != null && hId.isNotEmpty
+            ? query.where('householdId', isEqualTo: hId)
+            : query.where('userId', isEqualTo: uid))
+        .where('petName', isEqualTo: _originalName)
+        .get();
+  }
+
+  Future<void> _confirmDeletePet() async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete pet?'),
+        content: Text(
+            'This will permanently delete ${_originalName ?? 'this pet'} with all tasks, weight history and memories.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirm == true) _deletePet();
+  }
+
   void _deletePet() async {
     if (_isSaving) return;
 
@@ -210,37 +276,44 @@ class _PetDetailsPageState extends State<PetDetailsPage> {
     try {
       final batch = _firestore.batch();
       final user = _auth.currentUser;
+      final petRef = _firestore.collection('pets').doc(widget.petId);
+      final storagePathsToDelete = <String>[];
 
       if (user != null && _originalName != null) {
-        final tasksQuery = await _firestore
-            .collection('tasks')
-            .where('userId', isEqualTo: user.uid)
-            .where('petName', isEqualTo: _originalName)
-            .get();
+        final tasksQuery = await _tasksOfThisPet(user.uid);
         for (final doc in tasksQuery.docs) {
           batch.delete(doc.reference);
         }
       }
 
-      final weightQuery = await _firestore
-          .collection('pets')
-          .doc(widget.petId)
-          .collection('weightHistory')
-          .get();
+      final weightQuery = await petRef.collection('weightHistory').get();
       for (final doc in weightQuery.docs) {
         batch.delete(doc.reference);
       }
 
-      batch.delete(_firestore.collection('pets').doc(widget.petId));
+      // Emlékek (mérföldkövek) és a hozzájuk tartozó képek is törlődjenek.
+      final milestonesQuery = await petRef.collection('milestones').get();
+      for (final doc in milestonesQuery.docs) {
+        final path = doc.data()['storagePath'];
+        if (path is String && path.isNotEmpty) storagePathsToDelete.add(path);
+        batch.delete(doc.reference);
+      }
+
+      batch.delete(petRef);
       await batch.commit();
 
-      if (_imageUrl != null &&
-          _imageUrl!.isNotEmpty &&
-          _imageUrl!.contains('firebase_storage')) {
+      if (isFirebaseStorageUrl(_imageUrl)) {
         try {
           await _storage.refFromURL(_imageUrl!).delete();
         } catch (e) {
           debugPrint('Error deleting image from storage: $e');
+        }
+      }
+      for (final path in storagePathsToDelete) {
+        try {
+          await _storage.ref(path).delete();
+        } catch (e) {
+          debugPrint('Error deleting milestone image: $e');
         }
       }
 
@@ -511,7 +584,7 @@ class _PetDetailsPageState extends State<PetDetailsPage> {
       children: [
         Expanded(
           child: OutlinedButton(
-            onPressed: _isSaving ? null : _deletePet,
+            onPressed: _isSaving ? null : _confirmDeletePet,
             style: OutlinedButton.styleFrom(
               padding: const EdgeInsets.symmetric(vertical: 16),
               side: const BorderSide(color: Colors.redAccent),

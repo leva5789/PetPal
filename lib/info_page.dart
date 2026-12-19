@@ -7,6 +7,8 @@ import 'dart:convert';
 import 'app_theme.dart';
 import 'footer.dart';
 import 'widgets/premium_widgets.dart';
+import 'utils/api.dart';
+import 'utils/task_logic.dart';
 
 class InfoPage extends StatefulWidget {
   const InfoPage({super.key});
@@ -22,13 +24,14 @@ class _InfoPageState extends State<InfoPage> {
   List<Map<String, dynamic>> _petInfos = [];
   String? _dailyTip;
 
+  // A gyorsítótár felhasználóhoz kötött, hogy kijelentkezés után a következő
+  // felhasználó ne lássa az előző adatait.
   static List<Map<String, dynamic>>? _cachedPetInfos;
   static String? _cachedDailyTip;
+  static String? _cachedForUid;
 
-  static const String _generatePetInfoUrl =
-      'https://generatepetinfo-md6ydt4via-uc.a.run.app';
-  static const String _generateDailyTipUrl =
-      'https://generatedailytip-md6ydt4via-uc.a.run.app';
+  // Ha az AI nem válaszol, a hiba oka (HTTP kód) megjelenik a tipp alatt.
+  String? _aiError;
 
   @override
   void initState() {
@@ -37,6 +40,12 @@ class _InfoPageState extends State<InfoPage> {
   }
 
   Future<void> _loadAllData() async {
+    _aiError = null;
+    final currentUid = FirebaseAuth.instance.currentUser?.uid;
+    if (_cachedForUid != currentUid) {
+      _cachedPetInfos = null;
+      _cachedDailyTip = null;
+    }
     if (_cachedPetInfos != null && _cachedDailyTip != null) {
       if (mounted) {
         setState(() {
@@ -58,6 +67,7 @@ class _InfoPageState extends State<InfoPage> {
           .get();
 
       if (petsSnapshot.docs.isEmpty) {
+        if (!mounted) return;
         setState(() {
           _isLoading = false;
           _petInfos = [];
@@ -66,15 +76,19 @@ class _InfoPageState extends State<InfoPage> {
         return;
       }
 
+      // orderBy nélkül kérdezzük le (nem kell összetett index), és itt rendezzük.
       final recentTasksSnap = await FirebaseFirestore.instance
           .collection('tasks')
           .where('userId', isEqualTo: user.uid)
-          .orderBy('date', descending: true)
-          .limit(5)
           .get();
 
-      final recentTasks = recentTasksSnap.docs.map((d) {
-        final data = d.data();
+      final taskDocs = recentTasksSnap.docs
+          .map((d) => d.data())
+          .where((data) => parseTaskDate(data['date']) != null)
+          .toList()
+        ..sort((a, b) => parseTaskDate(b['date'])!
+            .compareTo(parseTaskDate(a['date'])!));
+      final recentTasks = taskDocs.take(5).map((data) {
         return "${data['description']} (${data['type']})";
       }).toList();
 
@@ -104,8 +118,12 @@ class _InfoPageState extends State<InfoPage> {
         }
       }
 
-      _cachedPetInfos = _petInfos;
-      _cachedDailyTip = _dailyTip;
+      // Sikertelen AI-hívás eredményét ne tároljuk, hogy legközelebb újrapróbálja.
+      if (_aiError == null) {
+        _cachedPetInfos = _petInfos;
+        _cachedDailyTip = _dailyTip;
+        _cachedForUid = user.uid;
+      }
 
       if (mounted) {
         setState(() {
@@ -127,8 +145,8 @@ class _InfoPageState extends State<InfoPage> {
       String petName, List<String> recentTasks) async {
     try {
       final response = await http.post(
-        Uri.parse(_generateDailyTipUrl),
-        headers: {'Content-Type': 'application/json'},
+        Uri.parse(PetPalApi.dailyTipUrl),
+        headers: await PetPalApi.authHeaders(),
         body: jsonEncode({
           'petName': petName,
           'recentTasks': recentTasks,
@@ -136,11 +154,13 @@ class _InfoPageState extends State<InfoPage> {
       );
 
       if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        return data['tip'] as String;
+        final data = jsonDecode(utf8.decode(response.bodyBytes));
+        return (data['tip'] ?? '').toString();
       }
+      _aiError = 'AI unavailable (HTTP ${response.statusCode})';
     } catch (e) {
-      print("Daily Tip Error: $e");
+      _aiError = 'AI unavailable (${e.runtimeType})';
+      debugPrint("Daily Tip Error: $e");
     }
     return "Remember to give your pet lots of love today! 🐾";
   }
@@ -148,8 +168,8 @@ class _InfoPageState extends State<InfoPage> {
   Future<Map<String, dynamic>?> _fetchPetInfo(String breed, String name) async {
     try {
       final response = await http.post(
-        Uri.parse(_generatePetInfoUrl),
-        headers: {'Content-Type': 'application/json'},
+        Uri.parse(PetPalApi.petInfoUrl),
+        headers: await PetPalApi.authHeaders(),
         body: jsonEncode({
           'breed': breed,
           'petName': name,
@@ -157,7 +177,10 @@ class _InfoPageState extends State<InfoPage> {
       );
 
       if (response.statusCode == 200) {
-        return jsonDecode(response.body) as Map<String, dynamic>;
+        final info =
+            jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+        info['breedName'] ??= breed;
+        return info;
       }
     } catch (e) {
       print("Pet Info Error ($breed): $e");
@@ -228,6 +251,16 @@ class _InfoPageState extends State<InfoPage> {
                                   children: [
                                     if (_dailyTip != null)
                                       _buildDailyTipToken(_dailyTip!),
+                                    if (_aiError != null)
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 6),
+                                        child: Text(
+                                          _aiError!,
+                                          style: TextStyle(
+                                              fontSize: 11,
+                                              color: Colors.grey[500]),
+                                        ),
+                                      ),
                                     const SizedBox(height: 24),
                                     _buildSectionTitle('Breed Insights',
                                         Icons.pets_rounded, isDark),

@@ -16,6 +16,7 @@ import 'package:petpal/main.dart';
 import 'chat.dart';
 import 'app_theme.dart';
 import 'pet_qr_code.dart';
+import 'utils/api.dart';
 
 class HomePage extends StatefulWidget {
   final String currentLanguage;
@@ -30,7 +31,29 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
 
-  int _selectedIndex = 0;
+  late Future<Map<String, String>> _userDataFuture;
+  Stream<List<Map<String, dynamic>>>? _petStream;
+  String? _petStreamHouseholdId;
+
+  // A mentett téma csak egyszer töltődjön vissza munkamenetenként.
+  static bool _themeRestored = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _userDataFuture = _getUserData();
+  }
+
+  void _restoreTheme(String? preference) {
+    if (_themeRestored || preference == null) return;
+    _themeRestored = true;
+    final mode = preference == 'dark' ? ThemeMode.dark : ThemeMode.light;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final app = MyApp.of(context);
+      if (app != null && app.themeMode != mode) app.toggleTheme(mode);
+    });
+  }
 
   Future<Map<String, String>> _getUserData() async {
     User? user = _auth.currentUser;
@@ -44,7 +67,9 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
           String fullName = (userDoc['fullName'] as String?) ?? 'N/A';
           String profilePictureUrl =
               (userDoc['profilePictureUrl'] as String?) ?? '';
-          String householdId = (userDoc['householdId'] as String?) ?? user.uid;
+          final data = userDoc.data() as Map<String, dynamic>? ?? {};
+          String householdId = (data['householdId'] as String?) ?? user.uid;
+          _restoreTheme(data['themePreference'] as String?);
 
           return {
             'fullName': fullName,
@@ -68,19 +93,35 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
   }
 
   Stream<List<Map<String, dynamic>>> _getPetStream(String? householdId) {
-    if (householdId == null) return const Stream.empty();
-
-    return _firestore
+    if (householdId == null || householdId.isEmpty) {
+      return const Stream.empty();
+    }
+    // Ugyanazt a streamet használjuk újraépítéskor, ne iratkozzunk fel újra.
+    if (_petStream != null && _petStreamHouseholdId == householdId) {
+      return _petStream!;
+    }
+    _petStreamHouseholdId = householdId;
+    return _petStream = _firestore
         .collection('pets')
         .where('householdId', isEqualTo: householdId)
         .snapshots()
         .map((snapshot) => snapshot.docs
-            .map((doc) => doc.data() as Map<String, dynamic>)
+            .map((doc) {
+              final data = doc.data() as Map<String, dynamic>;
+              data['id'] = doc.id; // régi dokumentumokban nincs 'id' mező
+              return data;
+            })
             .toList());
   }
 
   void _refreshData() {
-    setState(() {});
+    setState(() {
+      // Új streamet kérünk: a régi egyszeri feliratkozású stream nem
+      // hallgatható újra, amikor a StreamBuilder újra létrejön.
+      _petStream = null;
+      _petStreamHouseholdId = null;
+      _userDataFuture = _getUserData();
+    });
   }
 
   @override
@@ -93,7 +134,7 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       body: SafeArea(
         child: FutureBuilder<Map<String, String>>(
-          future: _getUserData(),
+          future: _userDataFuture,
           builder: (context, snapshot) {
             if (snapshot.connectionState == ConnectionState.waiting) {
               return _buildLoadingState(isDark);
@@ -328,7 +369,10 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
                           onThemeChanged: (mode) => myApp?.toggleTheme(mode),
                         ),
                       ),
-                    );
+                    ).then((_) {
+                      // Háztartás-csatlakozás vagy névváltozás után frissítünk.
+                      if (mounted) _refreshData();
+                    });
                   },
                 ).animate().scale(
                     delay: 400.ms, duration: 300.ms, curve: Curves.easeOut),
@@ -447,7 +491,8 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
                               context,
                               petId: petId,
                               petName: pet['name'] ?? 'Pet',
-                              petImageUrl: pet['profilePictureUrl'],
+                              petImageUrl:
+                                  pet['imageUrl'] ?? pet['profilePictureUrl'],
                             );
                           },
                           child: Container(
@@ -710,12 +755,15 @@ class PetImage extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
+    // A feltöltött fotó (imageUrl) elsőbbséget élvez az alapértelmezett képpel szemben.
+    String? pick(dynamic v) =>
+        (v is String && v.isNotEmpty) ? v : null;
+    final url = pick(pet['imageUrl']) ??
+        pick(pet['profilePictureUrl']) ??
+        defaultPetImageUrl;
+
     return Image.network(
-      pet['profilePictureUrl'] != null && pet['profilePictureUrl'].isNotEmpty
-          ? pet['profilePictureUrl']
-          : (pet['imageUrl'] != null && pet['imageUrl'].isNotEmpty
-              ? pet['imageUrl']
-              : 'https://images.unsplash.com/photo-1543466835-00a7907e9de1?auto=format&fit=crop&q=80&w=1000'),
+      url,
       fit: BoxFit.cover,
       loadingBuilder: (context, child, loadingProgress) {
         if (loadingProgress == null) return child;

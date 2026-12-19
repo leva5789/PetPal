@@ -1,9 +1,19 @@
 const functions = require("firebase-functions");
 const axios = require("axios");
-const cors = require("cors")({ origin: true }); // Automatically allow all origins
+const cors = require("cors")({ origin: true });
 const admin = require("firebase-admin");
+const { parseJsonFromModel, isAllowedImagePath } = require("./helpers");
 
 admin.initializeApp();
+
+// Az OpenAI kulcs Secret Managerből jön:
+//   firebase functions:secrets:set OPENAI_API_KEY
+// SOHA ne írd bele a kódba!
+const HTTP_OPTIONS = {
+  invoker: "public", // a Cloud Run szolgáltatás nyilvánosan hívható legyen (a hitelesítést mi végezzük)
+  secrets: ["OPENAI_API_KEY"],
+};
+const OPENAI_MODEL = "gpt-4.1-mini";
 
 // Kategória kulcsok, amikkel dolgozunk
 const CATEGORY_KEYS = [
@@ -22,76 +32,98 @@ const CATEGORY_KEYS = [
   "not_understood",    // értelmezhetetlen / random szöveg
 ];
 
-exports.petpalChat = functions.https.onRequest((req, res) => {
+const MAX_INPUT_LENGTH = 2000;
+
+function getOpenAIKey() {
+  const key = process.env.OPENAI_API_KEY;
+  return key && key.trim() ? key.trim() : null;
+}
+
+/**
+ * Ellenőrzi a Firebase ID tokent (Authorization: Bearer <token>).
+ * Csak bejelentkezett felhasználók hívhatják az OpenAI-t használó végpontokat,
+ * így idegenek nem tudják elhasználni a kreditet.
+ */
+async function requireUser(req, res) {
+  const header = req.headers.authorization || "";
+  const match = header.match(/^Bearer (.+)$/);
+  if (!match) {
+    res.status(401).json({ error: "Unauthorized" });
+    return null;
+  }
+  try {
+    return await admin.auth().verifyIdToken(match[1]);
+  } catch (e) {
+    res.status(401).json({ error: "Unauthorized" });
+    return null;
+  }
+}
+
+async function callOpenAI(messages, temperature) {
+  const key = getOpenAIKey();
+  if (!key) {
+    const err = new Error("Missing OpenAI key");
+    err.code = "missing_key";
+    throw err;
+  }
+  const body = { model: OPENAI_MODEL, messages };
+  if (temperature !== undefined) body.temperature = temperature;
+  const openaiRes = await axios.post("https://api.openai.com/v1/chat/completions", body, {
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+    timeout: 30000,
+  });
+  return (openaiRes.data?.choices?.[0]?.message?.content || "").trim();
+}
+
+// Hiba naplózása a szerveren, a kliens csak általános üzenetet kap (nem szivárog ki az OpenAI válasza).
+function sendError(res, err, publicMessage, extra = {}) {
+  const status = err.response?.status;
+  console.error(publicMessage, err.code || "", status || "", err.response?.data || err.message);
+  let code = 500;
+  if (err.code === "missing_key") code = 500;
+  else if (status === 429) code = 503; // pl. elfogyott a kredit / rate limit
+  else if (status) code = 502;
+  res.status(code).json({ error: publicMessage, ...extra });
+}
+
+function isNonEmptyString(v) {
+  return typeof v === "string" && v.trim().length > 0;
+}
+
+exports.petpalChat = functions.https.onRequest(HTTP_OPTIONS, (req, res) => {
   return cors(req, res, async () => {
+    if (!(await requireUser(req, res))) return;
+    const userMessage = req.body?.message;
+    if (!isNonEmptyString(userMessage) || userMessage.length > MAX_INPUT_LENGTH) {
+      res.status(400).json({ error: "Missing or invalid 'message' field" });
+      return;
+    }
     try {
-      const userMessage = req.body.message;
-      if (!userMessage || typeof userMessage !== "string") {
-        res.status(400).json({ error: "Missing or invalid 'message' field" });
-        return;
-      }
-
-      // TODO: Move to Google Secret Manager for production security
-      const OPENAI_KEY = process.env.OPENAI_API_KEY || "YOUR_OPENAI_API_KEY_HERE";
-      if (!OPENAI_KEY) {
-        console.error("Missing OpenAI key in code");
-        res.status(500).json({ error: "Server config error: missing OpenAI key" });
-        return;
-      }
-
-      const openaiRes = await axios.post(
-        "https://api.openai.com/v1/chat/completions",
+      const aiText = await callOpenAI([
         {
-          model: "gpt-4.1-mini",
-          messages: [
-            {
-              role: "system",
-              content:
-                "You are a helpful assistant specialized in pet care and solving pet-related problems. Please answer only questions related to pet care.",
-            },
-            { role: "user", content: userMessage },
-          ],
+          role: "system",
+          content:
+            "You are a helpful assistant specialized in pet care and solving pet-related problems. Please answer only questions related to pet care. Answer in the language of the user.",
         },
-        {
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${OPENAI_KEY}`,
-          },
-        }
-      );
-
-      const aiText = openaiRes.data.choices?.[0]?.message?.content || "";
+        { role: "user", content: userMessage },
+      ]);
       res.status(200).json({ reply: aiText });
     } catch (err) {
-      const status = err.response?.status || 500;
-      const data = err.response?.data || err.message || String(err);
-      console.error("OpenAI error:", data);
-      res.status(status).json({
-        error: "OpenAI request failed",
-        details: data,
-      });
+      sendError(res, err, "OpenAI request failed");
     }
   });
 });
 
-exports.categorizeTask = functions.https.onRequest((req, res) => {
+exports.categorizeTask = functions.https.onRequest(HTTP_OPTIONS, (req, res) => {
   return cors(req, res, async () => {
-    try {
-      const description = req.body.description;
-      if (!description || typeof description !== "string") {
-        res.status(400).json({ error: "Missing or invalid 'description' field" });
-        return;
-      }
+    if (!(await requireUser(req, res))) return;
+    const description = req.body?.description;
+    if (!isNonEmptyString(description) || description.length > MAX_INPUT_LENGTH) {
+      res.status(400).json({ error: "Missing or invalid 'description' field" });
+      return;
+    }
 
-      // TODO: Move to Google Secret Manager for production security
-      const OPENAI_KEY = process.env.OPENAI_API_KEY || "YOUR_OPENAI_API_KEY_HERE";
-      if (!OPENAI_KEY) {
-        console.error("Missing OpenAI key in code");
-        res.status(500).json({ error: "Server config error: missing OpenAI key" });
-        return;
-      }
-
-      const prompt = `
+    const prompt = `
 You are a classifier for dog-care tasks.
 
 You receive a short Hungarian or English description about a dog-related task.
@@ -116,114 +148,88 @@ Rules:
 - No extra text, no explanation.
 - If the description looks random or not understandable, use "not_understood".
 
-Description: "${description}"
+Description: ${JSON.stringify(description)}
 `;
 
-      const openaiRes = await axios.post(
-        "https://api.openai.com/v1/chat/completions",
-        {
-          model: "gpt-4.1-mini",
-          messages: [
-            {
-              role: "system",
-              content: "You are a strict JSON-free classifier. You answer with one category key only.",
-            },
-            {
-              role: "user",
-              content: prompt,
-            },
-          ],
-          temperature: 0,
-        },
-        {
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${OPENAI_KEY}`,
-          },
-        }
+    try {
+      const raw = await callOpenAI(
+        [
+          { role: "system", content: "You are a strict classifier. You answer with one category key only." },
+          { role: "user", content: prompt },
+        ],
+        0
       );
-
-      let category =
-        openaiRes.data?.choices?.[0]?.message?.content?.trim().toLowerCase() ||
-        "not_understood";
-
+      let category = raw.toLowerCase().replace(/["'`.\s]/g, "");
       if (!CATEGORY_KEYS.includes(category)) {
-        console.warn("Model returned unknown category:", category);
+        console.warn("Model returned unknown category:", raw);
         category = "not_understood";
       }
-
       res.status(200).json({ category });
     } catch (err) {
-      const status = err.response?.status || 500;
-      const data = err.response?.data || err.message || String(err);
-      console.error("OpenAI categorizeTask error:", data);
-      res.status(status).json({
-        error: "OpenAI categorizeTask failed",
-        details: data,
-        categoryFallback: "not_understood",
+      sendError(res, err, "OpenAI categorizeTask failed", { categoryFallback: "not_understood" });
+    }
+  });
+});
+
+exports.generatePetInfo = functions.https.onRequest(HTTP_OPTIONS, (req, res) => {
+  return cors(req, res, async () => {
+    if (!(await requireUser(req, res))) return;
+    const { breed, petName } = req.body || {};
+    if (!isNonEmptyString(breed) || breed.length > 100) {
+      res.status(400).json({ error: "Missing 'breed' field" });
+      return;
+    }
+    const name = isNonEmptyString(petName) ? petName.slice(0, 100) : "the dog";
+    const prompt = `Create a detailed, engaging profile for a ${JSON.stringify(breed)} named ${JSON.stringify(name)}. Structure the response as a JSON object with the string fields: description, care_instructions, fun_fact. Language: English.`;
+    try {
+      const content = await callOpenAI(
+        [
+          { role: "system", content: "You are a helpful pet expert. Respond in pure JSON format." },
+          { role: "user", content: prompt },
+        ],
+        0.7
+      );
+      const info = parseJsonFromModel(content);
+      res.status(200).json({
+        breedName: breed,
+        petName: name,
+        description: String(info.description || ""),
+        care_instructions: String(info.care_instructions || ""),
+        fun_fact: String(info.fun_fact || ""),
       });
-    }
-  });
-});
-
-exports.generatePetInfo = functions.https.onRequest((req, res) => {
-  return cors(req, res, async () => {
-    try {
-      const { breed, petName } = req.body;
-      // ... (rest of generatePetInfo logic) ... 
-      // I am truncating unchanged parts for brevity in this thought, but write_to_file needs full content.
-      // Wait, replace_file_content is better if I want to just prepend and append.
-      // But multi_replace_file_content is even better.
-      // Actually, I will just rewrite the whole file to be safe and clean.
-
-      // ... Re-inserting existing logic ...
-      if (!breed) {
-        res.status(400).json({ error: "Missing 'breed' field" });
-        return;
-      }
-      const OPENAI_KEY = process.env.OPENAI_API_KEY || "YOUR_OPENAI_API_KEY_HERE";
-      if (!OPENAI_KEY) { res.status(500).json({ error: "Missing OpenAI key" }); return; }
-
-      const prompt = `Create a detailed, engaging profile for a ${breed} named ${petName || "the dog"}. Structure response in JSON: description, care_instructions, fun_fact. Language: English.`;
-      const openaiRes = await axios.post("https://api.openai.com/v1/chat/completions", {
-        model: "gpt-4.1-mini",
-        messages: [{ role: "system", content: "You are a helpful pet expert. Respond in pure JSON format." }, { role: "user", content: prompt }],
-        temperature: 0.7,
-      }, { headers: { "Content-Type": "application/json", Authorization: `Bearer ${OPENAI_KEY}` } });
-
-      let content = openaiRes.data.choices[0].message.content.replace(/```json/g, "").replace(/```/g, "").trim();
-      res.status(200).json(JSON.parse(content));
     } catch (err) {
-      console.error("Error in generatePetInfo:", err);
-      res.status(500).json({ error: "Failed to generate info", details: err.message });
+      sendError(res, err, "Failed to generate info");
     }
   });
 });
 
-exports.generateDailyTip = functions.https.onRequest((req, res) => {
+exports.generateDailyTip = functions.https.onRequest(HTTP_OPTIONS, (req, res) => {
   return cors(req, res, async () => {
-    // ... logic ...
+    if (!(await requireUser(req, res))) return;
+    const { petName, recentTasks } = req.body || {};
+    const tasks = Array.isArray(recentTasks)
+      ? recentTasks.filter((t) => typeof t === "string").slice(0, 10).map((t) => t.slice(0, 200))
+      : [];
+    const tasksStr = tasks.length > 0 ? tasks.join(", ") : "no specific tasks recently";
+    const name = isNonEmptyString(petName) ? petName.slice(0, 100) : "Buddy";
+    const prompt = `Generate a daily care tip for dog ${JSON.stringify(name)}. Context (recent tasks): ${tasksStr}. One sentence.`;
     try {
-      const { petName, recentTasks } = req.body;
-      const OPENAI_KEY = process.env.OPENAI_API_KEY || "YOUR_OPENAI_API_KEY_HERE";
-      if (!OPENAI_KEY) { res.status(500).json({ error: "Missing OpenAI key" }); return; }
-      const tasksStr = recentTasks && recentTasks.length > 0 ? recentTasks.join(", ") : "no specific tasks recently";
-      const prompt = `Generate a daily care tip for dog ${petName || "Buddy"}. Context: ${tasksStr}. One sentence.`;
-      const openaiRes = await axios.post("https://api.openai.com/v1/chat/completions", {
-        model: "gpt-4.1-mini",
-        messages: [{ role: "system", content: "You are a friendly dog care companion." }, { role: "user", content: prompt }],
-        temperature: 0.7,
-      }, { headers: { "Content-Type": "application/json", Authorization: `Bearer ${OPENAI_KEY}` } });
-      res.status(200).json({ tip: openaiRes.data.choices[0].message.content.trim() });
+      const tip = await callOpenAI(
+        [
+          { role: "system", content: "You are a friendly dog care companion." },
+          { role: "user", content: prompt },
+        ],
+        0.7
+      );
+      res.status(200).json({ tip });
     } catch (err) {
-      console.error("Error in generateDailyTip:", err);
-      res.status(500).json({ error: "Failed to generate tip", details: err.message });
+      sendError(res, err, "Failed to generate tip");
     }
   });
 });
 
-// NEW FUNCTION: Proxy for Firebase Storage Images (Fixes CORS on Web)
-exports.getStorageImage = functions.https.onRequest((req, res) => {
+// Proxy a Firebase Storage képekhez (CORS megkerülése weben)
+exports.getStorageImage = functions.https.onRequest({ invoker: "public" }, (req, res) => {
   return cors(req, res, async () => {
     try {
       const filePath = req.query.path;
@@ -231,8 +237,11 @@ exports.getStorageImage = functions.https.onRequest((req, res) => {
         res.status(400).send("Missing path");
         return;
       }
+      if (!isAllowedImagePath(filePath)) {
+        res.status(403).send("Forbidden");
+        return;
+      }
 
-      // 1. Get reference to the file
       const bucket = admin.storage().bucket();
       const file = bucket.file(filePath);
 
@@ -242,20 +251,18 @@ exports.getStorageImage = functions.https.onRequest((req, res) => {
         return;
       }
 
-      // 2. Set long cache to avoid repeated function calls
-      res.set('Cache-Control', 'public, max-age=31536000, s-maxage=31536000');
+      res.set("Cache-Control", "public, max-age=31536000, s-maxage=31536000");
 
-      // 3. Pipe the file
       const readStream = file.createReadStream();
-      readStream.on('error', (err) => {
+      readStream.on("error", (err) => {
         console.error("Stream error:", err);
         res.status(500).end();
       });
       readStream.pipe(res);
-
     } catch (error) {
       console.error("Proxy error:", error);
       res.status(500).send("Internal Server Error");
     }
   });
 });
+
