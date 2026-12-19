@@ -40,7 +40,10 @@
 </head>
 
 <body>
-  <script src="flutter_bootstrap.js" async></script>
+  <!-- A betöltő beágyazva: így nem ragadhat be a böngésző gyorsítótárában. -->
+  <script>
+    {{flutter_bootstrap_js}}
+  </script>
 </body>
 
 </html>
